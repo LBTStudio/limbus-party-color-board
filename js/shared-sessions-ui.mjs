@@ -26,6 +26,7 @@ let displayNameInputVersion = 0;
 let displayNameComposing = false;
 
 const DISPLAY_NAME_SYNC_DELAY_MS = 450;
+const VIEW_ONLY_STORAGE_PREFIX = 'lbt_party_view_only:';
 
 function getApi() {
   if (!isSharedSessionsConfigured()) {
@@ -33,6 +34,24 @@ function getApi() {
   }
   if (!api) api = createSharedSessions();
   return api;
+}
+
+function isViewOnlyPreference(sessionId) {
+  if (!sessionId) return false;
+  try {
+    return localStorage.getItem(VIEW_ONLY_STORAGE_PREFIX + sessionId) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setViewOnlyPreference(sessionId, viewOnly) {
+  if (!sessionId) return;
+  try {
+    const key = VIEW_ONLY_STORAGE_PREFIX + sessionId;
+    if (viewOnly) localStorage.setItem(key, '1');
+    else localStorage.removeItem(key);
+  } catch { /* View-only preference is optional. */ }
 }
 
 function displayName() {
@@ -156,7 +175,7 @@ function shareabilityError() {
 
 function canEdit() {
   return !active
-    || (!active.accessRevoked && active.status !== 'closed' && !active.incomingState
+    || (!active.viewOnly && !active.accessRevoked && active.status !== 'closed' && !active.incomingState
       && ['owner', 'editor'].includes(active.role));
 }
 
@@ -172,10 +191,10 @@ function setRoute(route = '') {
   history.replaceState(null, '', url.pathname + url.search + url.hash);
 }
 
-function roleLabel(role) {
+function roleLabel(role, viewOnly = false) {
+  if (viewOnly || role === 'public-viewer') return '閲覧モード';
   if (role === 'owner') return '発行者';
   if (role === 'editor') return '編集者';
-  if (role === 'public-viewer') return '閲覧モード';
   return '閲覧者';
 }
 
@@ -301,7 +320,7 @@ function render() {
   $('#shared-create').disabled = !configured || createBusy;
   $('#shared-refresh').disabled = !configured || active?.role === 'public-viewer';
   $('#shared-role-label').textContent = active
-    ? roleLabel(active.role) + ' / revision ' + active.revision
+    ? roleLabel(active.role, active.viewOnly) + ' / revision ' + active.revision
     : 'この端末の個人編成';
 
   const list = $('#shared-session-list');
@@ -319,7 +338,7 @@ function render() {
       const memberCountLabel = Number.isInteger(memberCount) && memberCount >= 1
         ? memberCount + '/' + memberLimit + '名'
         : '人数取得中';
-      text.append(node('small', '', roleLabel(item.role) + ' · revision ' + (Number(item.revision) || 0)
+      text.append(node('small', '', roleLabel(item.role, selected && active?.viewOnly) + ' · revision ' + (Number(item.revision) || 0)
         + ' · ' + memberCountLabel));
       text.append(node('small', 'shared-session-owner', '発行者: ' + (item.owner_display_name || '編成主')));
       const activity = item.last_activity_at ? new Date(item.last_activity_at) : (item.updated_at ? new Date(item.updated_at) : null);
@@ -341,11 +360,18 @@ function render() {
   if (!active) return;
   $('#shared-active-title').textContent = active.title;
   const memberLimitLabel = Number(active.memberLimit) > 0 ? ' · 定員 ' + active.memberLimit + '名' : '';
-  $('#shared-active-meta').textContent = '発行者: ' + active.ownerDisplayName + ' · ' + roleLabel(active.role)
+  $('#shared-active-meta').textContent = '発行者: ' + active.ownerDisplayName + ' · ' + roleLabel(active.role, active.viewOnly)
     + memberLimitLabel + ' · revision ' + active.revision + ' · ' + activeStatusLabel();
   const owner = active.role === 'owner' && !active.accessRevoked && active.status !== 'closed';
-  $('#shared-join-edit').hidden = active.role !== 'public-viewer' || !active.publicEditEnabled;
-  $('#shared-join-edit').disabled = Boolean(active.controlBusy);
+  const activeMember = !active.accessRevoked && active.status !== 'closed'
+    && ['owner', 'editor'].includes(active.role);
+  const canResumeEditing = activeMember && active.viewOnly;
+  const canJoinEditing = active.role === 'public-viewer' && active.publicEditEnabled;
+  $('#shared-join-edit').hidden = !canResumeEditing && !canJoinEditing;
+  $('#shared-join-edit').textContent = canResumeEditing ? '編集に戻る' : '編集に参加';
+  $('#shared-join-edit').disabled = Boolean(active.controlBusy) || Boolean(active.saveBusy);
+  $('#shared-finish-edit').hidden = !activeMember || active.viewOnly;
+  $('#shared-finish-edit').disabled = Boolean(active.controlBusy) || Boolean(active.saveBusy);
   $('#shared-copy-session-link').hidden = false;
   $('#shared-refresh-snapshot').hidden = false;
   $('#shared-refresh-snapshot').disabled = Boolean(active.controlBusy);
@@ -502,6 +528,8 @@ async function activateSession(sessionId, prefetched = null) {
     sessionId: snapshot.session_id || sessionId,
     title: snapshot.title || '共有セッション',
     role: snapshot.role || 'public-viewer',
+    viewOnly: ['owner', 'editor'].includes(snapshot.role)
+      && isViewOnlyPreference(snapshot.session_id || sessionId),
     publicViewEnabled: snapshot.public_view_enabled !== false,
     publicEditEnabled: snapshot.public_edit_enabled !== false,
     memberLimit: Number(snapshot.member_limit) || 20,
@@ -577,7 +605,7 @@ function stopRealtime() {
 }
 
 async function refreshContributorNames(session) {
-  if (!session || active !== session || session.role === 'public-viewer') return;
+  if (!session || active !== session || session.viewOnly || session.role === 'public-viewer') return;
   if (session.saveBusy || session.retry || session.incomingState
     || !samePartyState(currentKeys(), currentPersonas(), session.lastSavedKeys, session.lastSavedPersonas)) return;
 
@@ -598,7 +626,7 @@ async function refreshContributorNames(session) {
 }
 
 async function startRealtime(session) {
-  if (!session || active !== session || !['owner', 'editor'].includes(session.role) || document.hidden) return;
+  if (!session || active !== session || session.viewOnly || !['owner', 'editor'].includes(session.role) || document.hidden) return;
   if (session.realtimeStarting || (realtimeChannel && realtimeConnected)) return;
 
   stopRealtime();
@@ -675,7 +703,7 @@ function stopPolling() {
 
 function schedulePoll(delay = null) {
   stopPolling();
-  if (!active || active.role === 'public-viewer' || realtimeConnected || active.accessRevoked || active.status === 'closed' || document.hidden) return;
+  if (!active || active.viewOnly || active.role === 'public-viewer' || realtimeConnected || active.accessRevoked || active.status === 'closed' || document.hidden) return;
   const busyWindow = Date.now() - active.lastActivity < 120000;
   const base = delay === null ? (busyWindow ? 60000 : 120000) : delay;
   pollTimer = setTimeout(() => pollSession(), Math.round(base + Math.random() * Math.min(900, base * 0.15)));
@@ -683,7 +711,7 @@ function schedulePoll(delay = null) {
 
 async function pollSession() {
   const session = active;
-  if (!session || document.hidden || session.accessRevoked || session.status === 'closed') return;
+  if (!session || session.viewOnly || document.hidden || session.accessRevoked || session.status === 'closed') return;
   if (session.saveBusy || session.pollBusy) {
     session.pollQueued = true;
     return;
@@ -694,7 +722,8 @@ async function pollSession() {
   session.pollQueued = false;
   const finishPoll = () => {
     session.pollBusy = false;
-    if (active === session && session.pollQueued && !session.saveBusy
+    if (session.viewOnly) session.pollQueued = false;
+    if (active === session && session.pollQueued && !session.saveBusy && !session.viewOnly
       && !session.accessRevoked && session.status !== 'closed') {
       session.pollQueued = false;
       setTimeout(() => { void pollSession(); }, 0);
@@ -705,7 +734,7 @@ async function pollSession() {
 
   try {
     const result = await getApi().pollSession(session.sessionId, session.revision);
-    if (active !== session) {
+    if (active !== session || session.viewOnly) {
       finishPoll();
       return;
     }
@@ -828,6 +857,7 @@ async function enterEditMode() {
     setStatus('編集参加を開始しています…');
     const snapshot = await getApi().joinPublicSession(session.sessionId, displayName());
     if (active !== session) return;
+    setViewOnlyPreference(session.sessionId, false);
     session.controlBusy = false;
     await activateSession(session.sessionId, snapshot);
     setStatus('編集参加しました。保存時はRealtime通知で他の編集者へ変更を知らせます。');
@@ -839,10 +869,47 @@ async function enterEditMode() {
   }
 }
 
+
+function finishEditMode() {
+  const session = active;
+  if (!session || session.viewOnly || !['owner', 'editor'].includes(session.role)
+    || session.accessRevoked || session.status === 'closed') return;
+
+  const switchError = sessionSwitchError();
+  if (switchError) {
+    setStatus(switchError + ' 未保存の編集や競合を解決してから閲覧モードへ切り替えてください。');
+    return;
+  }
+
+  setViewOnlyPreference(session.sessionId, true);
+  session.viewOnly = true;
+  session.pollQueued = false;
+  stopPolling();
+  stopRealtime();
+  bridge.renderAll();
+  statusMessage = '閲覧モードに切り替えました。共有編成の表示は続き、編集操作と自動同期を停止しています。';
+  render();
+}
+
+function resumeEditMode() {
+  const session = active;
+  if (!session || !session.viewOnly || !['owner', 'editor'].includes(session.role)
+    || session.accessRevoked || session.status === 'closed') return;
+
+  setViewOnlyPreference(session.sessionId, false);
+  session.viewOnly = false;
+  session.lastActivity = Date.now();
+  bridge.renderAll();
+  statusMessage = '編集モードに戻りました。最新の共有編成を確認しています。';
+  render();
+  void pollSession();
+  void startRealtime(session);
+}
+
 async function refreshActiveSnapshot() {
   const session = active;
   if (!session) return;
-  if (session.role === 'public-viewer') {
+  if (session.role === 'public-viewer' || session.viewOnly) {
     try {
       const snapshot = await getApi().readPublicSession(session.sessionId, { force: true });
       if (active === session) await activateSession(session.sessionId, snapshot);
@@ -1174,7 +1241,7 @@ function handleVisibility() {
     stopRealtime();
     return;
   }
-  if (active && !active.accessRevoked && ['owner', 'editor'].includes(active.role)) {
+  if (active && !active.viewOnly && !active.accessRevoked && ['owner', 'editor'].includes(active.role)) {
     void pollSession();
     void startRealtime(active);
   }
@@ -1385,7 +1452,11 @@ export async function initializeSharedSessionsUi(callbacks) {
   $('#shared-leave').addEventListener('click', () => leaveSession());
   $('#shared-archive').addEventListener('click', () => archiveActive());
   $('#shared-retry-save').addEventListener('click', () => retrySave());
-  $('#shared-join-edit').addEventListener('click', () => enterEditMode());
+  $('#shared-join-edit').addEventListener('click', () => {
+    if (active?.viewOnly) resumeEditMode();
+    else void enterEditMode();
+  });
+  $('#shared-finish-edit').addEventListener('click', () => finishEditMode());
   $('#shared-copy-session-link').addEventListener('click', () => copySessionLink());
   $('#shared-refresh-snapshot').addEventListener('click', () => refreshActiveSnapshot());
   $('#shared-public-view-enabled').addEventListener('change', () => updatePublicAccess());
@@ -1396,7 +1467,7 @@ export async function initializeSharedSessionsUi(callbacks) {
   document.addEventListener('click', handleSharedClick);
   document.addEventListener('visibilitychange', handleVisibility);
   window.addEventListener('online', () => {
-    if (active && !active.accessRevoked && ['owner', 'editor'].includes(active.role)) {
+    if (active && !active.viewOnly && !active.accessRevoked && ['owner', 'editor'].includes(active.role)) {
       void pollSession();
       void startRealtime(active);
     }
