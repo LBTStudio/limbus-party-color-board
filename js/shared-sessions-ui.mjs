@@ -887,7 +887,7 @@ function finishEditMode() {
   stopPolling();
   stopRealtime();
   bridge.renderAll();
-  statusMessage = '閲覧モードに切り替えました。共有編成の表示は続き、編集操作と自動同期を停止しています。';
+  statusMessage = '閲覧モードに切り替えました。この端末の編集操作と自動同期を停止しています（編集参加枠と権限は維持されます）。';
   render();
 }
 
