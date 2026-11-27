@@ -441,6 +441,7 @@ test('shared editors can finish editing and return to a persistent view-only mod
   assert.match(finish, /sessionSwitchError\(\)/);
   assert.match(finish, /setViewOnlyPreference\(session\.sessionId, true\)/);
   assert.match(finish, /session\.viewOnly = true/);
+  assert.match(finish, /編集参加枠と権限は維持されます/);
   assert.match(finish, /stopPolling\(\)[\s\S]*?stopRealtime\(\)[\s\S]*?bridge\.renderAll\(\)/);
 
   const resumeStart = sharedUi.indexOf('function resumeEditMode()');
