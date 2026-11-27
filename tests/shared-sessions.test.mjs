@@ -426,6 +426,39 @@ test('shared-session admin actions are bound to their captured session and block
   assert.match(sharedUi, /adminItem\(label, description, controls = \[\][\s\S]*?active\?\.controlBusy/);
 });
 
+
+test('shared editors can finish editing and return to a persistent view-only mode without leaving the session', () => {
+  assert.ok(sharedUi.includes("const VIEW_ONLY_STORAGE_PREFIX = 'lbt_party_view_only:';"));
+  assert.match(sharedUi, /function isViewOnlyPreference\(sessionId\)[\s\S]*?localStorage\.getItem\(VIEW_ONLY_STORAGE_PREFIX \+ sessionId\)/);
+  assert.match(sharedUi, /function setViewOnlyPreference\(sessionId, viewOnly\)[\s\S]*?localStorage\.setItem\(key, '1'\)[\s\S]*?localStorage\.removeItem\(key\)/);
+  assert.match(sharedUi, /function canEdit\(\)[\s\S]*?!active\.viewOnly[\s\S]*?\['owner', 'editor'\]\.includes\(active\.role\)/);
+  assert.match(sharedUi, /viewOnly: \['owner', 'editor'\]\.includes\(snapshot\.role\)[\s\S]*?isViewOnlyPreference/);
+
+  const finishStart = sharedUi.indexOf('function finishEditMode()');
+  const finishEnd = sharedUi.indexOf('function resumeEditMode()', finishStart);
+  const finish = sharedUi.slice(finishStart, finishEnd);
+  assert.ok(finishStart >= 0 && finishEnd > finishStart);
+  assert.match(finish, /sessionSwitchError\(\)/);
+  assert.match(finish, /setViewOnlyPreference\(session\.sessionId, true\)/);
+  assert.match(finish, /session\.viewOnly = true/);
+  assert.match(finish, /stopPolling\(\)[\s\S]*?stopRealtime\(\)[\s\S]*?bridge\.renderAll\(\)/);
+
+  const resumeStart = sharedUi.indexOf('function resumeEditMode()');
+  const resumeEnd = sharedUi.indexOf('async function refreshActiveSnapshot()', resumeStart);
+  const resume = sharedUi.slice(resumeStart, resumeEnd);
+  assert.ok(resumeStart >= 0 && resumeEnd > resumeStart);
+  assert.match(resume, /setViewOnlyPreference\(session\.sessionId, false\)/);
+  assert.match(resume, /session\.viewOnly = false/);
+  assert.match(resume, /void pollSession\(\)[\s\S]*?void startRealtime\(session\)/);
+
+  assert.match(sharedUi, /async function startRealtime\(session\)[\s\S]*?session\.viewOnly/);
+  assert.match(sharedUi, /function schedulePoll\([\s\S]*?active\.viewOnly/);
+  assert.match(sharedUi, /async function pollSession\(\)[\s\S]*?session\.viewOnly/);
+  assert.match(sharedUi, /async function refreshActiveSnapshot\(\)[\s\S]*?session\.role === 'public-viewer' \|\| session\.viewOnly/);
+  assert.match(html, /id="shared-finish-edit"[^>]*hidden>編集を終了して閲覧に戻る/);
+  assert.match(sharedUi, /\$\('#shared-finish-edit'\)\.addEventListener\('click', \(\) => finishEditMode\(\)\)/);
+  assert.match(sharedUi, /\$\('#shared-join-edit'\)\.addEventListener\('click', \(\) => \{[\s\S]*?if \(active\?\.viewOnly\) resumeEditMode\(\);[\s\S]*?else void enterEditMode\(\);/);
+});
 test('workspace creation prevents duplicate requests while CAPTCHA or RPC work is pending', () => {
   assert.match(sharedUi, /let createBusy = false/);
   assert.match(sharedUi, /async function createSession\(\)[\s\S]*?if \(createBusy\) return/);
