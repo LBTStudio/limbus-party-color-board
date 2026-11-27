@@ -362,7 +362,7 @@ function render() {
   const memberLimitLabel = Number(active.memberLimit) > 0 ? ' · 定員 ' + active.memberLimit + '名' : '';
   $('#shared-active-meta').textContent = '発行者: ' + active.ownerDisplayName + ' · ' + roleLabel(active.role, active.viewOnly)
     + memberLimitLabel + ' · revision ' + active.revision + ' · ' + activeStatusLabel();
-  const owner = active.role === 'owner' && !active.accessRevoked && active.status !== 'closed';
+  const owner = active.role === 'owner' && !active.viewOnly && !active.accessRevoked && active.status !== 'closed';
   const activeMember = !active.accessRevoked && active.status !== 'closed'
     && ['owner', 'editor'].includes(active.role);
   const canResumeEditing = activeMember && active.viewOnly;
