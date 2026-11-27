@@ -457,6 +457,7 @@ test('shared editors can finish editing and return to a persistent view-only mod
   assert.match(sharedUi, /async function refreshActiveSnapshot\(\)[\s\S]*?session\.role === 'public-viewer' \|\| session\.viewOnly/);
   assert.match(html, /id="shared-finish-edit"[^>]*hidden>編集を終了して閲覧に戻る/);
   assert.match(sharedUi, /\$\('#shared-finish-edit'\)\.addEventListener\('click', \(\) => finishEditMode\(\)\)/);
+  assert.match(sharedUi, /const owner = active\.role === 'owner' && !active\.viewOnly/);
   assert.match(sharedUi, /\$\('#shared-join-edit'\)\.addEventListener\('click', \(\) => \{[\s\S]*?if \(active\?\.viewOnly\) resumeEditMode\(\);[\s\S]*?else void enterEditMode\(\);/);
 });
 test('workspace creation prevents duplicate requests while CAPTCHA or RPC work is pending', () => {
@@ -709,7 +710,7 @@ test('main board groups roster maintenance actions and gives sharing a clear per
   assert.ok(!sharedUi.includes('a[href="#shared-panel"]'));
   assert.ok(sharedUi.includes('setSharedPanelOpen(true)'));
   assert.ok(sharedUi.includes('else if (nextOpen && !active) void refreshSessions()'));
-  assert.ok(sharedUi.includes("$('#shared-join-edit').addEventListener('click', () => enterEditMode())"));
+  assert.match(sharedUi, /\$\('#shared-join-edit'\)\.addEventListener\('click', \(\) => \{[\s\S]*?if \(active\?\.viewOnly\) resumeEditMode\(\);[\s\S]*?else void enterEditMode\(\);/);
   assert.ok(sharedUi.includes("$('#shared-refresh-snapshot').addEventListener('click', () => refreshActiveSnapshot())"));
   assert.ok(sharedUi.includes("$('#shared-public-edit-enabled').addEventListener('change', () => updatePublicAccess())"));
   assert.ok(sharedUi.includes("$('#shared-copy-session-link').addEventListener('click', () => copySessionLink())"));
