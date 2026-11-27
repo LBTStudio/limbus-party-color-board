@@ -1133,3 +1133,19 @@ test('shared party matrix attributes each persona to its adding member and follo
   assert.match(sharedUi, /bridge\.setPartyKeys\(session\.lastSavedKeys, session\.lastSavedPersonas\)/);
   assert.match(sharedUi, /key !== 'addedByDisplayName'/);
 });
+
+
+test('async workspace activation rechecks the active board after fetching and ignores stale open requests', () => {
+  assert.match(sharedUi, /let sessionActivationId = 0;/);
+  const start = sharedUi.indexOf('async function activateSession(');
+  const end = sharedUi.indexOf('async function refreshAdmin()', start);
+  const activation = sharedUi.slice(start, end);
+  const fetch = activation.indexOf('await getApi().readPublicSession(sessionId)');
+  const staleGuard = activation.indexOf('if (requestId !== sessionActivationId || active !== expectedActive) return false;');
+  const recheck = activation.indexOf('const pendingSwitchError = sessionSwitchError();');
+  const replaceBoard = activation.indexOf('bridge.setPartyKeys(snapshot.party_keys, remotePersonas(snapshot));');
+  assert.ok(fetch >= 0, 'network read can remain pending while the current board is interactive');
+  assert.ok(staleGuard > fetch, 'a newer open request or a changed active workspace invalidates the response');
+  assert.ok(recheck > staleGuard, 'unsaved edits made during the read are checked again');
+  assert.ok(replaceBoard > recheck, 'the current party is not replaced before the second guard');
+});

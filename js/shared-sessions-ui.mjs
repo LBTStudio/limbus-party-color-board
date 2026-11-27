@@ -5,6 +5,8 @@ import { forgetKnownSharedSession, readKnownSharedSessions, rememberKnownSharedS
 const $ = (selector) => document.querySelector(selector);
 let api = null;
 let active = null;
+/* Discard stale asynchronous reads when a more recent workspace open starts. */
+let sessionActivationId = 0;
 let personalPartySnapshot = null;
 let sessions = [];
 let admin = null;
@@ -514,9 +516,18 @@ function sessionSwitchError() {
 async function activateSession(sessionId, prefetched = null) {
   const switchError = sessionSwitchError();
   if (switchError) throw new Error(switchError);
+  const requestId = ++sessionActivationId;
+  const expectedActive = active;
   const snapshot = prefetched && Array.isArray(prefetched.party_keys)
     ? prefetched
     : await getApi().readPublicSession(sessionId);
+
+  // Reading a target session can take long enough for the current party to
+  // change, or for a newer open request to complete. Revalidate both before
+  // replacing the board so a late response cannot discard local edits.
+  if (requestId !== sessionActivationId || active !== expectedActive) return false;
+  const pendingSwitchError = sessionSwitchError();
+  if (pendingSwitchError) throw new Error(pendingSwitchError);
   if (snapshot.status === 'closed') throw new Error('このセッションは終了されています。');
   if (!Array.isArray(snapshot.party_keys)) throw new Error('編成データが取得できませんでした。');
   rememberKnownSharedSession(snapshot.session_id || sessionId, snapshot.title || '共有スペース');
@@ -563,6 +574,7 @@ async function activateSession(sessionId, prefetched = null) {
     await refreshSessions();
     if (active && ['owner', 'editor'].includes(active.role)) void startRealtime(active);
   }
+  return true;
 }
 
 async function refreshAdmin() {
