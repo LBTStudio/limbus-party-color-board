@@ -239,6 +239,16 @@ export function createSharedSessions() {
         p_operation: operation,
       });
     },
+    // Labels are not composition, so they travel through their own narrow RPC that
+    // can only rewrite playerName per slot.
+    async setSlotLabels(sessionId, expectedRevision, operationId, labels) {
+      return rpc('set_party_slot_labels', {
+        p_session_id: sessionId,
+        p_expected_revision: expectedRevision,
+        p_operation_id: operationId,
+        p_labels: Array.isArray(labels) ? labels : [],
+      });
+    },
     async getAdmin(sessionId) {
       return rpc('list_party_session_admin', { p_session_id: sessionId });
     },

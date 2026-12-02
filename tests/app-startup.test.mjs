@@ -6,6 +6,7 @@ const app = readFileSync(new URL('../js/app.mjs', import.meta.url), 'utf8');
 const personaImport = readFileSync(new URL('../js/persona-import.mjs', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 const styles = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+const sharedUi = readFileSync(new URL('../js/shared-sessions-ui.mjs', import.meta.url), 'utf8');
 
 test('startup sync updates every picker mode button without throwing', () => {
   const match = app.match(/function syncPickerMode\(\) \{([\s\S]*?)\n\}/);
@@ -172,7 +173,8 @@ test('party member PL names persist in the matrix and detail cards show speed an
   assert.match(save, /playerName: sanitizePlayerName\(entry\.playerName\)/);
   assert.match(app, /getPartyEntries: \(\) => state\.party\.map/);
   assert.match(app, /assignmentOnly: true/);
-  assert.match(app, /playerNamesByKey/);
+  // Per-slot player names survive repeated persona keys.
+  assert.match(app, /takeSnapshot\(entry\.key\)/);
   assert.match(styles, /\.card-player-input/);
   assert.match(styles, /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
 });
@@ -186,7 +188,8 @@ test('PL-name edit uses the normal persistence and shared-session save path', ()
   assert.match(handler, /entry\.playerName = sanitizePlayerName\(input\.value\)/);
   assert.match(handler, /saveState\(\)/);
   assert.match(handler, /renderMatrix\(\)/);
-  assert.match(handler, /canEditParty\(\)/);
+  // PL names are a per-participant label, so the guard is the label capability.
+  assert.match(handler, /canEditPersonaLabels\(\)/);
   assert.doesNotMatch(handler, /renderAll\(\)/, 'do not replace the input/button while the user is clicking away');
 });
 
@@ -315,4 +318,50 @@ test('the full persona-name matrix cell opens details, including its padding are
   assert.ok(hitArea.includes('outline: 2px solid var(--gold-hi);'));
   assert.ok(hitArea.includes('@media (min-width: 1120px) and (min-height: 720px)'));
   assert.ok(hitArea.includes('.matrix-persona-select {\n    padding: 0 6px;'));
+});
+
+test('a shared link never paints the personal board before the route resolves', () => {
+  const bootStart = app.indexOf('async function boot()');
+  const boot = app.slice(bootStart, app.indexOf('\nboot();', bootStart));
+  assert.ok(bootStart >= 0);
+  // The placeholder replaces the board only when the URL already carries a route.
+  assert.match(boot, /const deferBoard = hasPendingSharedRoute\(\)/);
+  assert.match(boot, /init\(await response\.json\(\), \{ deferBoard \}\)/);
+  // The controller reveals the personal board only when the route did not claim it.
+  assert.match(boot, /const revealBoard = \(\) => \{ if \(deferBoard\) renderAll\(\); \}/);
+  assert.match(boot, /revealBoard,/);
+  assert.match(sharedUi, /typeof callbacks\.revealBoard === 'function' && !active && !pendingJoinChoice/);
+  // A failed shared init must not strand the visitor on the placeholder.
+  assert.match(boot, /catch \(sharedError\)[\s\S]*?if \(deferBoard\) renderAll\(\);/);
+  // Local visits keep the synchronous first paint.
+  assert.match(app, /if \(options\.deferBoard\) renderSharedRouteLoading\(\);\n\s*else renderAll\(\);/);
+});
+
+test('the same persona may fill several slots and each slot keeps its own label', () => {
+  // The picker offers an already-fielded persona again and says how many are used.
+  assert.doesNotMatch(app, /const alreadySelected = selectedKeys\.has\(persona\.key\)/);
+  assert.match(app, /entry\.key === persona\.key && index !== state\.pickerIndex/);
+  assert.match(app, /編成済み \$\{inPartyCount\}/);
+  assert.doesNotMatch(app, /その人格はすでに編成されています/);
+  // Slot identity is the entry object, so duplicate keys stay distinct.
+  assert.match(app, /const slot = state\.party\.indexOf\(entry\) \+ 1;/);
+  assert.match(app, /const originalIndex = state\.party\.indexOf\(entry\);/);
+});
+
+test('share URLs carry one label per slot so duplicate personas stay distinct', () => {
+  const readStart = app.indexOf('function readUrlPlayerNames(');
+  const readEnd = app.indexOf('function sanitizeParty(', readStart);
+  const reader = app.slice(readStart, readEnd);
+  assert.ok(readStart >= 0 && readEnd > readStart);
+  // Labels are matched by position against the `p` key order, not by persona key.
+  assert.match(reader, /function readUrlPlayerNames\(urlKeys\)/);
+  assert.match(reader, /item\[0\] === urlKeys\?\.\[index\]/);
+  assert.doesNotMatch(reader, /new Map\(/);
+  const saveStart = app.indexOf("params.set('p', state.party.map");
+  const saveEnd = app.indexOf("params.delete('pl');", saveStart);
+  const writer = app.slice(saveStart, saveEnd);
+  assert.ok(saveStart >= 0 && saveEnd > saveStart);
+  // One entry per slot, including unnamed slots, keeps the positions aligned.
+  assert.match(writer, /state\.party\.map\(\(entry, index\) => \[entry\.key, labels\[index\]\]\)/);
+  assert.doesNotMatch(writer, /namedEntries/);
 });

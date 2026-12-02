@@ -148,9 +148,10 @@ function colorPattern(persona) {
 
 export function sortParty(party, mode, selectedSin, personaMap, selectedSkill = 'all') {
   const copy = [...party];
-  const originalIndex = new Map(party.map((entry, index) => [entry.key, index]));
+  // Keyed by entry object, not persona key: the same persona may occupy several slots.
+  const originalIndex = new Map(party.map((entry, index) => [entry, index]));
   const persona = (entry) => personaMap.get(entry.key);
-  const fallback = (a, b) => originalIndex.get(a.key) - originalIndex.get(b.key);
+  const fallback = (a, b) => originalIndex.get(a) - originalIndex.get(b);
   const selectedSkillIndex = /^S[0-4]$/.test(selectedSkill) ? Number(selectedSkill.slice(1)) : -1;
   const selectedSkillMatch = (target) => {
     if (selectedSkillIndex < 0) return 0;
@@ -448,11 +449,6 @@ export function parsePartySheet(text, personas) {
     const resolved = resolvePersona(personas, { key, name, no, kind });
     if (resolved.error) {
       errors.push(`${rowIndex + 1}行目: ${resolved.error}`);
-      continue;
-    }
-
-    if (party.some((entry) => entry.key === resolved.persona.key)) {
-      errors.push(`${rowIndex + 1}行目: ${resolved.persona.name} が重複しています。`);
       continue;
     }
 

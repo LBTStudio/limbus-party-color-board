@@ -160,7 +160,9 @@ test('Turnstile token is wired into anonymous signup and documented as a fail-cl
 
 test('public viewers do not poll; editors use Realtime with slow polling fallback', () => {
   assert.match(sharedUi, /document\.hidden/);
-  assert.match(sharedUi, /active\.role === 'public-viewer'/);
+  // A member whose only write is a PL name still needs live updates; a visitor who
+  // never joined is the only pure reader left.
+  assert.match(sharedUi, /function isBoardParticipant\(session\)[\s\S]*?session\.canEditLabels === true/);
   assert.match(sharedUi, /realtimeConnected/);
   assert.match(sharedUi, /startRealtime\(active\)/);
   assert.match(sharedUi, /schedulePoll\(10000\)/);
@@ -239,7 +241,7 @@ test('public share route offers edit participation or viewing and retires old in
   assert.match(route, /if \(token \|\| requestedSessionId\)[\s\S]*?招待制は廃止されました/);
   assert.doesNotMatch(route, /requestAccess|checkAccess|scheduleAccessCheck/);
   assert.match(sharedUi, /async function enterEditMode\(\)[\s\S]*?joinPublicSession/);
-  assert.match(sharedUi, /function schedulePoll\(delay = null\)[\s\S]*?active\.role === 'public-viewer'/);
+  assert.match(sharedUi, /function schedulePoll\(delay = null\)[\s\S]*?!isBoardParticipant\(active\)/);
 });
 
 test('session switching preserves the personal snapshot and ignores stale admin responses', () => {
@@ -452,10 +454,10 @@ test('shared editors can finish editing and return to a persistent view-only mod
   assert.match(resume, /session\.viewOnly = false/);
   assert.match(resume, /void pollSession\(\)[\s\S]*?void startRealtime\(session\)/);
 
-  assert.match(sharedUi, /async function startRealtime\(session\)[\s\S]*?session\.viewOnly/);
-  assert.match(sharedUi, /function schedulePoll\([\s\S]*?active\.viewOnly/);
+  assert.match(sharedUi, /async function startRealtime\(session\)[\s\S]*?!isBoardParticipant\(session\)/);
+  assert.match(sharedUi, /function isBoardParticipant\(session\)[\s\S]*?!session\.viewOnly/);
   assert.match(sharedUi, /async function pollSession\(\)[\s\S]*?session\.viewOnly/);
-  assert.match(sharedUi, /async function refreshActiveSnapshot\(\)[\s\S]*?session\.role === 'public-viewer' \|\| session\.viewOnly/);
+  assert.match(sharedUi, /async function refreshActiveSnapshot\(\)[\s\S]*?!isBoardParticipant\(session\)/);
   assert.match(html, /id="shared-finish-edit"[^>]*hidden>編集を終了して閲覧に戻る/);
   assert.match(sharedUi, /\$\('#shared-finish-edit'\)\.addEventListener\('click', \(\) => finishEditMode\(\)\)/);
   assert.match(sharedUi, /const owner = active\.role === 'owner' && !active\.viewOnly/);
@@ -749,6 +751,65 @@ test('party capacity is twenty across the client and deployed RPC migrations', (
   assert.match(partyCapacityMigration, /grant execute on function public\.apply_party_edit_v2.*to authenticated/i);
 });
 
+test('one persona may occupy several party slots', () => {
+  const duplicateSlots = read('../supabase/migrations/202612020001_allow_duplicate_persona_slots.sql');
+  // Composition is positional, so the database must not require distinct keys.
+  assert.doesNotMatch(duplicateSlots, /DUPLICATE_PERSONA_KEY/);
+  assert.doesNotMatch(duplicateSlots, /DUPLICATE_PARTY_PLAYER_ASSIGNMENT/);
+  assert.doesNotMatch(duplicateSlots, /DUPLICATE_LOCAL_PERSONA_SNAPSHOT/);
+  assert.doesNotMatch(duplicateSlots, /count\(distinct k\)/i);
+  // Capacity and per-slot field validation stay in force.
+  assert.match(duplicateSlots, /cardinality\(p_party_keys\) > 20/i);
+  assert.match(duplicateSlots, /revoke all on function public\.apply_party_edit_v2/i);
+  assert.match(duplicateSlots, /grant execute on function public\.apply_party_edit_v2.*to authenticated/i);
+  // Attribution compares per-key counts so a repeated slot is still credited.
+  assert.match(duplicateSlots, /select distinct selected\.persona_key/);
+});
+
+test('a read-only member may correct PL names but not edit the composition', () => {
+  const duplicateSlots = read('../supabase/migrations/202612020001_allow_duplicate_persona_slots.sql');
+  const labelRpc = duplicateSlots.slice(duplicateSlots.indexOf('function public.set_party_slot_labels'));
+
+  // The label RPC is separate from composition and only rewrites playerName.
+  assert.match(labelRpc, /if not found or v_role not in \('owner','editor','viewer'\) then/);
+  assert.match(labelRpc, /MEMBER_REQUIRED/);
+  assert.doesNotMatch(labelRpc, /p_party_keys/);
+  assert.match(labelRpc, /jsonb_set\(v_pick, '\{playerName\}', v_label, true\)/);
+  assert.match(labelRpc, /PARTY_LABEL_COUNT_MISMATCH/);
+  assert.match(labelRpc, /grant execute on function public\.set_party_slot_labels.*to authenticated/i);
+
+  // Composition still requires an editor, unchanged.
+  assert.match(duplicateSlots, /if not found or v_role not in \('owner','editor'\) then raise exception 'EDITOR_REQUIRED'/);
+
+  // A member who never edits is still told apart from an unjoined visitor.
+  assert.match(duplicateSlots, /'can_edit_labels', coalesce\(v_member_role in \('owner', 'editor', 'viewer'\), false\)/);
+  assert.match(sharedUi, /canEditLabels: snapshot\.can_edit_labels === true/);
+
+  // The board gates the label editor separately from the composition editor.
+  assert.match(app, /function canEditPersonaLabels\(\)[\s\S]*?controller\.canEditLabels/);
+  assert.match(app, /data-player-name-index="\$\{originalIndex\}"[\s\S]*?canEditPersonaLabels\(\)/);
+  assert.match(sharedUi, /canEditLabels,/);
+
+  // A label-only draft is the one change a non-editor may save, and it must not
+  // go through the composition RPC.
+  assert.match(sharedUi, /const labelOnly = !canEdit\(\) && canEditLabels\(\) && labelOnlyChange\(keys, personas\)/);
+  assert.match(sharedUi, /label: labelOnly \? 'slot_labels' : 'party_update'/);
+  assert.match(sharedUi, /await getApi\(\)\.setSlotLabels\(/);
+  assert.match(read('../js/shared-sessions.mjs'), /async setSlotLabels\(sessionId, expectedRevision, operationId, labels\)/);
+});
+test('label capability survives every snapshot path without widening the role', () => {
+  // One normalizer keeps the client on owner/editor/public-viewer while carrying
+  // the read-only label permission beside it.
+  assert.match(sharedUi, /function applyRoleCapability\(session, role\)/);
+  assert.match(sharedUi, /session\.canEditLabels = \['owner', 'editor', 'viewer'\]\.includes\(role\)/);
+  assert.match(sharedUi, /session\.role = role === 'viewer' \? 'public-viewer' : role/);
+  // Every path that can report a role must go through that normalizer.
+  const roleWrites = sharedUi.match(/(?:session|active)\.role = [^=]/g) || [];
+  assert.equal(roleWrites.length, 1, "only applyRoleCapability may assign the role: " + roleWrites.length);
+  assert.match(sharedUi, /function applySnapshot\(snapshot\)[\s\S]*?applyRoleCapability\(active, snapshot\.role\)/);
+  // A lost membership is handled like lost editor access, not retried forever.
+  assert.match(sharedUi, /EDITOR_REQUIRED\|MEMBER_REQUIRED\|SESSION_ACCESS_DENIED/);
+});
 test('LBT local persona snapshots are synchronized through authorized shared-session RPCs', () => {
   const localImport = read('../js/persona-import.mjs');
   assert.match(html, /LBT保存データを読み込む/);
@@ -788,7 +849,9 @@ test('shared snapshots persist bounded PL names and resistance fields without we
   assert.match(playerAssignmentMigration, /'resBlunt',coalesce\(v_persona->'resBlunt'/);
   assert.match(playerAssignmentMigration, /v_role not in \('owner','editor'\)/i);
   assert.match(app, /assignmentOnly: true/);
-  assert.match(app, /playerNamesByKey\.set/);
+  // Snapshots are matched per slot, since one persona may occupy several slots.
+  assert.match(app, /snapshotsByKey\.get\(snapshot\.key\)\.push/);
+  assert.match(app, /const snapshot = takeSnapshot\(entry\.key\)/);
   assert.match(sharedUi, /currentPartyEntries\(\)/);
 });
 
@@ -1125,7 +1188,8 @@ test('shared party matrix attributes each persona to its adding member and follo
   assert.doesNotMatch(contributorMigration, /grant execute on function public\.party_session_persona_authors/i);
 
   assert.match(app, /entry\.playerName \|\| entry\.addedByDisplayName \|\| 'PL未設定'/);
-  assert.match(app, /contributorNamesByKey/);
+  // Contributor names are resolved per slot, so repeated personas keep their own author.
+  assert.match(app, /snapshot\?\.addedByDisplayName/);
   assert.match(app, /addedByDisplayName: currentSharedContributorName\(\)/);
   assert.match(sharedUi, /getDisplayName: \(\) => active \? displayName\(\) : ''/);
   assert.match(sharedUi, /function refreshContributorNames\(session\)/);
