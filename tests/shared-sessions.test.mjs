@@ -1237,3 +1237,23 @@ test('a server without the label RPC degrades instead of retrying forever', () =
   // Composition rights are unaffected: a missing label RPC is not lost access.
   assert.doesNotMatch(sharedUi, /isMissingRpc[\s\S]{0,160}accessRevoked = true/);
 });
+
+test('a save does not discard edits typed while it was in flight', () => {
+  // Adopting the saved snapshot re-renders from the server copy. Doing that
+  // unconditionally threw away anything typed between the request and its reply,
+  // which is easy to hit because each keystroke change triggers a save.
+  const sendSave = sharedUi.slice(
+    sharedUi.indexOf('async function sendSave(session, operation)'),
+    sharedUi.indexOf('async function retrySave()'),
+  );
+  assert.ok(sendSave.length > 0);
+  assert.match(
+    sendSave,
+    /if \(samePartyState\(currentKeys\(\), currentPersonas\(\), operation\.keys, operation\.personas\)\) \{\n\s*bridge\.setPartyKeys\(/
+  );
+  // The draft that arrived mid-flight must still be saved once the request ends.
+  assert.match(
+    sendSave,
+    /if \(!session\.retry && !session\.incomingState\n\s*&& !samePartyState\(currentKeys\(\), currentPersonas\(\), session\.lastSavedKeys, session\.lastSavedPersonas\)\) \{\n\s*onPartyChanged\(\);/
+  );
+});

@@ -1167,7 +1167,13 @@ async function sendSave(session, operation) {
     session.revision = Number(result.revision) || session.revision;
     session.lastSavedKeys = Array.isArray(result.party_keys) ? [...result.party_keys] : [...operation.keys];
     session.lastSavedPersonas = remotePersonas(result);
-    bridge.setPartyKeys(session.lastSavedKeys, session.lastSavedPersonas);
+    // Adopting the saved snapshot re-renders from the server copy, which would
+    // discard anything typed while the request was in flight. Only adopt it when
+    // the board still holds exactly what this operation saved; otherwise the
+    // finally block below sees the newer draft and saves it.
+    if (samePartyState(currentKeys(), currentPersonas(), operation.keys, operation.personas)) {
+      bridge.setPartyKeys(session.lastSavedKeys, session.lastSavedPersonas);
+    }
     session.retry = null;
     session.status = 'saved';
     session.title = result.title || session.title;
