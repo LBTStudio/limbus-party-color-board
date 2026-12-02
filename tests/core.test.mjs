@@ -127,6 +127,21 @@ test('skill-specific resource sorting prioritizes a matching tactical slot befor
   assert.deepEqual(sortParty(slotParty, 'color', '色欲', slotMap, 'all').map((entry) => entry.key), ['a', 'b']);
 });
 
+test('duplicate persona slots keep their own identity when sorting', () => {
+  const first = { key: 'n48' };
+  const second = { key: 'n34' };
+  const third = { key: 'n48' };
+  const party = [first, second, third];
+
+  for (const mode of ['default', 'no-asc', 'no-desc', 'name', 'speed-desc', 'pattern']) {
+    const sorted = sortParty(party, mode, null, map);
+    assert.equal(sorted.length, 3, mode);
+    assert.deepEqual(new Set(sorted), new Set(party), mode);
+  }
+  // Slots that tie on the same persona key fall back to their original order.
+  assert.deepEqual(sortParty(party, 'no-asc', null, map), [second, first, third]);
+});
+
 test('passive resource requirements parse sin names and quantities without guessing from prose', () => {
   assert.deepEqual(
     parsePassiveRequirements('色欲x2 共鳴').map(({ sin, count }) => ({ sin, count })),
@@ -240,14 +255,16 @@ test('TSV import accepts a name when the legacy number is ambiguous', () => {
   assert.equal(result.party[0].key, 't1');
 });
 
-test('TSV import rejects duplicates and over-capacity parties', () => {
+test('TSV import allows duplicate personas and rejects over-capacity parties', () => {
   const duplicate = [
     'メンバー名\t人格番号\t人格名',
     'a\t48\t黒獣-卯',
     'b\t48\t黒獣-卯',
   ].join('\n');
   const duplicateResult = parsePartySheet(duplicate, personas);
-  assert.ok(duplicateResult.errors.some((error) => /重複/.test(error)));
+  assert.deepEqual(duplicateResult.errors, []);
+  assert.equal(duplicateResult.party.length, 2);
+  assert.ok(duplicateResult.party.every((entry) => entry.key === 'n48'));
 
   assert.equal(MAX_PARTY, 20);
 

@@ -283,16 +283,21 @@ function applySharedPartySnapshot(keys, sharedPersonas = []) {
   const selectedKeys = new Set(Array.isArray(keys) ? keys : []);
   const sharedSnapshots = (Array.isArray(sharedPersonas) ? sharedPersonas : [])
     .filter((persona) => selectedKeys.has(persona?.key));
-  const playerNamesByKey = new Map();
-  const contributorNamesByKey = new Map();
+  // Snapshots arrive one per slot in party order, and the same persona may occupy
+  // several slots. Match them positionally per key instead of collapsing to a Map.
+  const snapshotsByKey = new Map();
   for (const snapshot of sharedSnapshots) {
-    if (typeof snapshot?.playerName === 'string' || snapshot?.assignmentOnly === true) {
-      playerNamesByKey.set(snapshot.key, sanitizePlayerName(snapshot.playerName));
-    }
-    if (typeof snapshot?.addedByDisplayName === 'string') {
-      contributorNamesByKey.set(snapshot.key, snapshot.addedByDisplayName.trim().slice(0, 40));
-    }
+    if (!snapshotsByKey.has(snapshot.key)) snapshotsByKey.set(snapshot.key, []);
+    snapshotsByKey.get(snapshot.key).push(snapshot);
   }
+  const consumedByKey = new Map();
+  const takeSnapshot = (key) => {
+    const list = snapshotsByKey.get(key);
+    if (!list) return null;
+    const used = consumedByKey.get(key) || 0;
+    consumedByKey.set(key, used + 1);
+    return list[used] || null;
+  };
   const byKey = new Map(state.localPersonas.map((persona) => [persona.key, persona]));
   const incoming = sharedSnapshots
     .filter((persona) => persona?.assignmentOnly !== true)
@@ -314,13 +319,16 @@ function applySharedPartySnapshot(keys, sharedPersonas = []) {
     }
   }
   refreshPersonaPool(state.localPersonas);
-  state.party = (sanitizeParty(keys) || []).map((entry) => ({
-    ...entry,
-    playerName: playerNamesByKey.has(entry.key)
-      ? playerNamesByKey.get(entry.key)
-      : sanitizePlayerName(entry.playerName),
-    addedByDisplayName: contributorNamesByKey.get(entry.key) || entry.addedByDisplayName || '',
-  }));
+  state.party = (sanitizeParty(keys) || []).map((entry) => {
+    const snapshot = takeSnapshot(entry.key);
+    const playerName = typeof snapshot?.playerName === 'string' || snapshot?.assignmentOnly === true
+      ? sanitizePlayerName(snapshot.playerName)
+      : sanitizePlayerName(entry.playerName);
+    const addedByDisplayName = typeof snapshot?.addedByDisplayName === 'string'
+      ? snapshot.addedByDisplayName.trim().slice(0, 40)
+      : entry.addedByDisplayName || '';
+    return { ...entry, playerName, addedByDisplayName };
+  });
   const missing = (Array.isArray(keys) ? keys : []).filter((entry) => !state.map.has(typeof entry === 'string' ? entry : entry?.key));
   if (missing.length) {
     showToast('共有編成に必要な追加人格データが不足しています。共有元で再保存してください。');
@@ -355,27 +363,29 @@ function readUrlKeys() {
   return params.get('p').split(',').map((key) => key.trim()).filter(Boolean);
 }
 
-function readUrlPlayerNames() {
+// Labels travel per slot position, matching the `p` key order. A key-keyed map
+// would give two slots of the same persona the same name.
+function readUrlPlayerNames(urlKeys) {
   const params = new URLSearchParams(location.search);
   try {
     const parsed = JSON.parse(params.get('pl') || '[]');
-    if (!Array.isArray(parsed)) return new Map();
-    return new Map(parsed.slice(0, MAX_PARTY)
-      .filter((item) => Array.isArray(item) && typeof item[0] === 'string')
-      .map(([key, name]) => [key, sanitizePlayerName(name)]));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(0, MAX_PARTY).map((item, index) => (
+      Array.isArray(item) && typeof item[0] === 'string' && item[0] === urlKeys?.[index]
+        ? sanitizePlayerName(item[1])
+        : ''
+    ));
   } catch {
-    return new Map();
+    return [];
   }
 }
 
 function sanitizeParty(entries) {
   if (!Array.isArray(entries)) return null;
-  const seen = new Set();
   const party = [];
   for (const entry of entries) {
     const key = typeof entry === 'string' ? entry : entry?.key;
-    if (typeof key !== 'string' || !state.map.has(key) || seen.has(key)) continue;
-    seen.add(key);
+    if (typeof key !== 'string' || !state.map.has(key)) continue;
     party.push({
       key,
       playerName: sanitizePlayerName(typeof entry === 'string' ? '' : entry?.playerName),
@@ -437,11 +447,14 @@ function saveState() {
     // emit a URL that looks shareable but cannot reconstruct the custom persona elsewhere.
     if (state.party.length > 0 && !containsLocalOnlyPersona) {
       params.set('p', state.party.map((entry) => entry.key).join(','));
-      const namedEntries = state.party
-        .filter((entry) => sanitizePlayerName(entry.playerName))
-        .map((entry) => [entry.key, sanitizePlayerName(entry.playerName)]);
-      if (namedEntries.length) params.set('pl', JSON.stringify(namedEntries));
-      else params.delete('pl');
+      const labels = state.party.map((entry) => sanitizePlayerName(entry.playerName));
+      // Emit one entry per slot so duplicates keep their own label; a slot without a
+      // name still occupies its position.
+      if (labels.some(Boolean)) {
+        params.set('pl', JSON.stringify(state.party.map((entry, index) => [entry.key, labels[index]])));
+      } else {
+        params.delete('pl');
+      }
     } else {
       params.delete('p');
       params.delete('pl');
@@ -453,7 +466,28 @@ function saveState() {
   }
 }
 
-function init(data) {
+function hasPendingSharedRoute() {
+  const hash = new URLSearchParams(location.hash.slice(1));
+  return Boolean(hash.get('session') || hash.get('request') || hash.get('invite'));
+}
+
+// A shared link is resolved from the cloud, so painting the local board first
+// would flash an unrelated lineup before the shared one replaces it.
+function renderSharedRouteLoading() {
+  // Neutral wording: the route may still resolve to the access chooser, where the
+  // board stays empty until the visitor picks a mode.
+  $('#source-meta').textContent = '共有スペースを準備中';
+  $('#party-count').textContent = '—';
+  $('#party-count-2').textContent = '—';
+  $('#resource-cards').innerHTML = '<p class="empty">共有スペースを準備しています…</p>';
+  $('#party-cards').innerHTML = '';
+  $('#empty-state').hidden = true;
+  $('#matrix thead').innerHTML = '';
+  $('#matrix tbody').innerHTML = '';
+  $('#matrix tfoot').innerHTML = '';
+}
+
+function init(data, options = {}) {
   state.data = data;
   state.localPersonas = loadLocalPersonas(browserStorage());
   refreshLbtAccountOptions();
@@ -478,10 +512,10 @@ function init(data) {
     isLegacySample,
   });
   const missingUrlKeys = urlKeys === null ? [] : urlKeys.filter((key) => !state.map.has(key));
-  const urlPlayerNames = readUrlPlayerNames();
-  state.party = party.slice(0, MAX_PARTY).map((entry) => (
-    urlPlayerNames.has(entry.key)
-      ? { ...entry, playerName: urlPlayerNames.get(entry.key) }
+  const urlPlayerNames = readUrlPlayerNames(urlKeys);
+  state.party = party.slice(0, MAX_PARTY).map((entry, index) => (
+    urlPlayerNames[index]
+      ? { ...entry, playerName: urlPlayerNames[index] }
       : entry
   ));
 
@@ -491,7 +525,8 @@ function init(data) {
   state.previousPartySort = state.partySort === 'color' ? 'default' : state.partySort;
 
   bindEvents();
-  renderAll();
+  if (options.deferBoard) renderSharedRouteLoading();
+  else renderAll();
   if (urlKeys !== null && missingUrlKeys.length > 0) {
     const missingLocalPersona = missingUrlKeys.some((key) => /^(?:lbt-sync-|lbt-original-|manual-)/iu.test(key));
     showToast(missingLocalPersona
@@ -526,7 +561,7 @@ function bindEvents() {
     const index = Number(input.dataset.playerNameIndex);
     const entry = state.party[index];
     if (!entry) return;
-    if (!canEditParty()) {
+    if (!canEditPersonaLabels()) {
       input.value = sanitizePlayerName(entry.playerName);
       showToast('このセッションは閲覧のみです。');
       return;
@@ -653,6 +688,14 @@ function canEditParty() {
   return window.sharedPartySession?.canEdit?.() ?? true;
 }
 
+// PL names are a shared label on the persona a participant fields, not composition:
+// every participant may edit them, including one who is currently viewing only.
+function canEditPersonaLabels() {
+  const controller = window.sharedPartySession;
+  if (!controller?.isActive) return true;
+  return controller.canEditLabels?.() ?? canEditParty();
+}
+
 function currentSharedContributorName() {
   return String(window.sharedPartySession?.getDisplayName?.() || '').trim().slice(0, 40);
 }
@@ -752,7 +795,7 @@ function renderMatrix() {
   for (const entry of sorted) {
     const persona = state.map.get(entry.key);
     if (!persona) continue;
-    const slot = state.party.findIndex((item) => item.key === entry.key) + 1;
+    const slot = state.party.indexOf(entry) + 1;
     const isSelectedDetail = state.selectedDetailKey === entry.key;
     body += `<tr class="${isSelectedDetail ? 'is-selected-detail' : ''}">`;
     body += `<th scope="row" class="member"><button type="button" class="matrix-persona-select" data-action="select-persona" data-key="${escapeHtml(entry.key)}" aria-pressed="${isSelectedDetail}"><span class="member-label">${escapeHtml(entry.playerName || entry.addedByDisplayName || 'PL未設定')}</span><span class="member-name" title="${escapeHtml(persona.name)}">${escapeHtml(persona.name)}<span class="member-kind">${personaKindLabel(persona)}</span></span></button></th>`;
@@ -807,7 +850,7 @@ function renderParty() {
   for (const entry of sorted) {
     const persona = state.map.get(entry.key);
     if (!persona) continue;
-    const originalIndex = state.party.findIndex((item) => item.key === entry.key);
+    const originalIndex = state.party.indexOf(entry);
     const playerName = sanitizePlayerName(entry.playerName);
     const colorCount = state.selectedSin ? countColor(persona, state.selectedSin) : 0;
     const cardClass = [
@@ -869,7 +912,7 @@ function renderParty() {
               <span>PL名</span>
               <input class="card-player-input" type="text" maxlength="80"
                 data-player-name-index="${originalIndex}" value="${escapeHtml(playerName)}"
-                placeholder="PL名を入力" aria-label="${escapeHtml(persona.name)}の担当PL名" ${canEditParty() ? '' : 'disabled'}>
+                placeholder="PL名を入力" aria-label="${escapeHtml(persona.name)}の担当PL名" ${canEditPersonaLabels() ? '' : 'disabled'}>
             </label>
             <span class="kind-badge">${personaKindLabel(persona)}</span>
             <span class="card-no">${escapeHtml(personaNumberLabel(persona))}</span>
@@ -1188,8 +1231,6 @@ function saveManualPersonaFromDialog() {
 
 function renderPickerList() {
   const query = state.pickerQuery.trim().normalize('NFKC').toLowerCase();
-  const selectedKeys = new Set(state.party.map((entry) => entry.key));
-  const currentKey = state.pickerIndex !== null ? state.party[state.pickerIndex]?.key : null;
   const selectedAccount = state.lbtAccounts.find((account) => account.id === state.selectedLbtAccountId) || null;
   const ownedOnly = Boolean(selectedAccount && !state.showUnownedPersonas);
 
@@ -1214,17 +1255,19 @@ function renderPickerList() {
   });
 
   $('#picker-list').innerHTML = results.map((persona) => {
-    const alreadySelected = selectedKeys.has(persona.key) && persona.key !== currentKey;
-    const disabled = alreadySelected;
+    // The same persona may be added to several slots, so an existing pick stays selectable.
+    const inPartyCount = state.party.filter((entry, index) => (
+      entry.key === persona.key && index !== state.pickerIndex
+    )).length;
     const colors = [...new Set(persona.slots.flatMap((slot) => slot.colors))];
     const keywords = persona.keywords.length > 0 ? persona.keywords.join('・') : (persona.affiliation || '—');
-    const stateLabel = alreadySelected ? '編成済み' : '';
+    const stateLabel = inPartyCount > 0 ? `編成済み ${inPartyCount}` : '';
     const sourceBadge = persona.localOnly
       ? `<span class="persona-source-badge">${persona.variantType === 'sync' ? '同期' : 'オリ'}</span>`
       : '';
     const pickerButton = `
       <button type="button" class="picker-item" data-action="pick-persona" data-key="${escapeHtml(persona.key)}"
-        ${disabled ? 'disabled' : ''} aria-label="${escapeHtml(`${personaNumberLabel(persona)} ${persona.name}${stateLabel ? ` ${stateLabel}` : ''}`)}">
+        aria-label="${escapeHtml(`${personaNumberLabel(persona)} ${persona.name}${stateLabel ? ` ${stateLabel}` : ''}`)}">
         <span class="picker-main">
           <span class="picker-line">
             <span class="picker-no">${escapeHtml(personaNumberLabel(persona))}</span>
@@ -1288,12 +1331,6 @@ function choosePersona(key) {
   if (!canEditParty()) { showToast('このセッションは閲覧のみです。'); return; }
   const persona = state.map.get(key);
   if (!persona) return;
-  const existingIndex = state.party.findIndex((entry) => entry.key === key);
-  if (existingIndex >= 0 && existingIndex !== state.pickerIndex) {
-    showToast('その人格はすでに編成されています。');
-    return;
-  }
-
   if (state.pendingAdd) {
     if (state.party.length >= MAX_PARTY) {
       showToast(`編成は最大 ${MAX_PARTY} 名です。`);
@@ -1465,10 +1502,16 @@ async function boot() {
   try {
     const response = await fetch(DATA_URL, { cache: 'no-cache' });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    init(await response.json());
+    const deferBoard = hasPendingSharedRoute();
+    init(await response.json(), { deferBoard });
+    // The shared controller calls this once it knows whether the route owns the
+    // board. Until then a shared link shows the loading placeholder, not the
+    // personal board it is about to replace.
+    const revealBoard = () => { if (deferBoard) renderAll(); };
     try {
       const { initializeSharedSessionsUi } = await import('./shared-sessions-ui.mjs');
       await initializeSharedSessionsUi({
+        revealBoard,
         getPartyKeys: () => state.party.map((entry) => entry.key),
         getPartyEntries: () => state.party.map((entry) => ({
           key: entry.key,
@@ -1486,6 +1529,8 @@ async function boot() {
       console.error('Shared sessions UI failed to initialize', sharedError);
       const sharedStatus = document.querySelector('#shared-status');
       if (sharedStatus) sharedStatus.textContent = '共有機能の初期化に失敗しました。個人編成はそのまま利用できます。';
+      // Never leave a shared link showing a placeholder forever.
+      if (deferBoard) renderAll();
     }
   } catch (error) {
     console.error(error);

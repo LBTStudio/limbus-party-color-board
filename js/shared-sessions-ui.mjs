@@ -179,6 +179,47 @@ function canEdit() {
       && ['owner', 'editor'].includes(active.role));
 }
 
+// Every snapshot path may report the stored membership role, but the rest of this
+// module branches on owner / editor / public-viewer alone. Normalize once here and
+// keep the label capability, which is the one thing a read-only role still grants.
+function applyRoleCapability(session, role) {
+  if (!role) return;
+  session.canEditLabels = ['owner', 'editor', 'viewer'].includes(role);
+  session.role = role === 'viewer' ? 'public-viewer' : role;
+}
+
+// Live updates matter to anyone who can write to the board, which now includes a
+// member whose only write is a PL name. Only a visitor who never joined is a pure
+// reader with nothing to reconcile.
+function isBoardParticipant(session) {
+  return Boolean(session) && !session.viewOnly && !session.accessRevoked
+    && session.status !== 'closed' && session.canEditLabels === true;
+}
+
+// PL names describe the persona a participant fields, so they are not composition:
+// every member may correct them, including one whose role is read-only. The server
+// only reports the capability for members, so an unjoined visitor stays locked out.
+function canEditLabels() {
+  if (!active) return true;
+  if (active.accessRevoked || active.status === 'closed' || active.incomingState) return false;
+  // View-only is a per-device stop for everyone who could edit, so it wins here too.
+  if (['owner', 'editor'].includes(active.role)) return !active.viewOnly;
+  return active.canEditLabels === true;
+}
+
+// True when this draft differs from the saved state only in per-slot PL names.
+// Uses the same normalization as samePartyState so a server-injected contributor
+// name cannot make every label edit look like a composition change.
+function labelOnlyChange(keys, personas) {
+  if (!active || !sameKeys(keys, active.lastSavedKeys)) return false;
+  const withoutLabels = (list) => (Array.isArray(list) ? list : []).map((persona) => {
+    const rest = { ...(persona && typeof persona === 'object' ? persona : {}) };
+    delete rest.playerName;
+    return rest;
+  });
+  return personaSignature(withoutLabels(personas)) === personaSignature(withoutLabels(active.lastSavedPersonas));
+}
+
 function setStatus(message) {
   statusMessage = message;
   render();
@@ -318,7 +359,7 @@ function render() {
       : 'この共有スペースでは新しい編集参加が停止されています。閲覧のみ利用できます。';
   }
   $('#shared-create').disabled = !configured || createBusy;
-  $('#shared-refresh').disabled = !configured || active?.role === 'public-viewer';
+  $('#shared-refresh').disabled = !configured || (Boolean(active) && !active.canEditLabels);
   $('#shared-role-label').textContent = active
     ? roleLabel(active.role, active.viewOnly) + ' / revision ' + active.revision
     : 'この端末の個人編成';
@@ -535,6 +576,7 @@ async function activateSession(sessionId, prefetched = null) {
     memberLimit: Number(snapshot.member_limit) || 20,
     ownerDisplayName: snapshotOwnerDisplayName(snapshot),
     revision: Number(snapshot.revision) || 0,
+    canEditLabels: snapshot.can_edit_labels === true,
     lastSavedKeys: [...snapshot.party_keys],
     lastSavedPersonas: remotePersonas(snapshot),
     status: 'saved',
@@ -558,10 +600,10 @@ async function activateSession(sessionId, prefetched = null) {
     ? '保存済みの閲覧キャッシュを表示しています。必要に応じて「編成を更新」を押してください。'
     : '「' + active.title + '」を開きました。閲覧中は自動同期・定期通信を行いません。';
   render();
-  if (['owner', 'editor', 'viewer'].includes(active.role)) {
+  if (isBoardParticipant(active)) {
     // refreshSessions already loads the owner roster; don't make a second admin RPC.
     await refreshSessions();
-    if (active && ['owner', 'editor'].includes(active.role)) void startRealtime(active);
+    if (active && isBoardParticipant(active)) void startRealtime(active);
   }
 }
 
@@ -605,7 +647,7 @@ function stopRealtime() {
 }
 
 async function refreshContributorNames(session) {
-  if (!session || active !== session || session.viewOnly || session.role === 'public-viewer') return;
+  if (!session || active !== session || !isBoardParticipant(session)) return;
   if (session.saveBusy || session.retry || session.incomingState
     || !samePartyState(currentKeys(), currentPersonas(), session.lastSavedKeys, session.lastSavedPersonas)) return;
 
@@ -626,7 +668,7 @@ async function refreshContributorNames(session) {
 }
 
 async function startRealtime(session) {
-  if (!session || active !== session || session.viewOnly || !['owner', 'editor'].includes(session.role) || document.hidden) return;
+  if (!isBoardParticipant(session) || active !== session || document.hidden) return;
   if (session.realtimeStarting || (realtimeChannel && realtimeConnected)) return;
 
   stopRealtime();
@@ -703,7 +745,7 @@ function stopPolling() {
 
 function schedulePoll(delay = null) {
   stopPolling();
-  if (!active || active.viewOnly || active.role === 'public-viewer' || realtimeConnected || active.accessRevoked || active.status === 'closed' || document.hidden) return;
+  if (!isBoardParticipant(active) || realtimeConnected || document.hidden) return;
   const busyWindow = Date.now() - active.lastActivity < 120000;
   const base = delay === null ? (busyWindow ? 60000 : 120000) : delay;
   pollTimer = setTimeout(() => pollSession(), Math.round(base + Math.random() * Math.min(900, base * 0.15)));
@@ -757,7 +799,7 @@ async function pollSession() {
       return;
     }
     const previousRole = session.role;
-    if (result.role) session.role = result.role === 'viewer' ? 'public-viewer' : result.role;
+    applyRoleCapability(session, result.role);
     if (result.public_view_enabled !== undefined) session.publicViewEnabled = result.public_view_enabled !== false;
     if (result.public_edit_enabled !== undefined) session.publicEditEnabled = result.public_edit_enabled !== false;
     if (Number(result.member_limit) > 0) session.memberLimit = Number(result.member_limit);
@@ -825,7 +867,7 @@ function applySnapshot(snapshot) {
   if (!active || !Array.isArray(snapshot.party_keys)) return;
   active.revision = Number(snapshot.revision) || active.revision;
   active.title = snapshot.title || active.title;
-  active.role = snapshot.role || active.role;
+  applyRoleCapability(active, snapshot.role);
   active.ownerDisplayName = snapshotOwnerDisplayName(snapshot, active.ownerDisplayName);
   if (Number(snapshot.member_limit) > 0) active.memberLimit = Number(snapshot.member_limit);
   active.lastSavedKeys = [...snapshot.party_keys];
@@ -909,7 +951,7 @@ function resumeEditMode() {
 async function refreshActiveSnapshot() {
   const session = active;
   if (!session) return;
-  if (session.role === 'public-viewer' || session.viewOnly) {
+  if (!isBoardParticipant(session)) {
     try {
       const snapshot = await getApi().readPublicSession(session.sessionId, { force: true });
       if (active === session) await activateSession(session.sessionId, snapshot);
@@ -1034,9 +1076,11 @@ async function updatePublicAccess() {
 }
 
 function onPartyChanged() {
-  if (!active || !canEdit() || active.incomingState || active.retry || active.saveBusy) return;
+  if (!active || active.incomingState || active.retry || active.saveBusy) return;
   const keys = currentKeys();
   const personas = currentPersonas();
+  const labelOnly = !canEdit() && canEditLabels() && labelOnlyChange(keys, personas);
+  if (!canEdit() && !labelOnly) return;
   if (samePartyState(keys, personas, active.lastSavedKeys, active.lastSavedPersonas)) return;
   const shareError = shareabilityError();
   if (shareError) {
@@ -1052,7 +1096,9 @@ function onPartyChanged() {
     personas,
     expectedRevision: active.revision,
     operationId: crypto.randomUUID(),
-    label: 'party_update',
+    // A label-only change must not claim composition rights it does not have.
+    label: labelOnly ? 'slot_labels' : 'party_update',
+    labelsOnly: labelOnly,
   };
   active.retry = operation;
   active.status = 'saving';
@@ -1065,14 +1111,21 @@ function onPartyChanged() {
 
 async function sendSave(session, operation) {
   try {
-    const result = await getApi().applyParty(
-      session.sessionId,
-      operation.expectedRevision,
-      operation.operationId,
-      operation.keys,
-      operation.personas,
-      operation.label,
-    );
+    const result = operation.labelsOnly
+      ? await getApi().setSlotLabels(
+        session.sessionId,
+        operation.expectedRevision,
+        operation.operationId,
+        operation.personas.map((persona) => String(persona?.playerName ?? '').slice(0, 80)),
+      )
+      : await getApi().applyParty(
+        session.sessionId,
+        operation.expectedRevision,
+        operation.operationId,
+        operation.keys,
+        operation.personas,
+        operation.label,
+      );
     if (active !== session) return;
     if (result.status === 'conflict') {
       session.revision = Number(result.revision) || session.revision;
@@ -1093,13 +1146,16 @@ async function sendSave(session, operation) {
     session.status = 'saved';
     session.title = result.title || session.title;
     session.ownerDisplayName = snapshotOwnerDisplayName(result, session.ownerDisplayName);
-    const roleChanged = session.role !== (result.role || session.role);
-    session.role = result.role || session.role;
+    const previousRole = session.role;
+    applyRoleCapability(session, result.role);
+    const roleChanged = session.role !== previousRole;
     statusMessage = '保存済み · revision ' + session.revision;
     if (roleChanged) bridge.renderAll();
   } catch (error) {
     if (active !== session) return;
-    if (/EDITOR_REQUIRED|SESSION_ACCESS_DENIED|42501|permission denied/i.test(String(error.code || '') + ' ' + String(error.message || ''))) {
+    // MEMBER_REQUIRED means the membership row is gone, so a label write cannot be
+    // retried either; treat it like any other lost access instead of looping.
+    if (/EDITOR_REQUIRED|MEMBER_REQUIRED|SESSION_ACCESS_DENIED|42501|permission denied/i.test(String(error.code || '') + ' ' + String(error.message || ''))) {
       session.accessRevoked = true;
       session.status = 'closed';
       session.retry = null;
@@ -1241,7 +1297,7 @@ function handleVisibility() {
     stopRealtime();
     return;
   }
-  if (active && !active.viewOnly && !active.accessRevoked && ['owner', 'editor'].includes(active.role)) {
+  if (isBoardParticipant(active)) {
     void pollSession();
     void startRealtime(active);
   }
@@ -1418,7 +1474,10 @@ export async function initializeSharedSessionsUi(callbacks) {
     get personalPartySnapshot() { return personalPartySnapshot ? personalPartySnapshot.map((entry) => ({ ...entry })) : null; },
     getDisplayName: () => active ? displayName() : '',
     canEdit,
+    canEditLabels,
     onPartyChanged,
+    // True while a shared link owns the board and the local board must stay hidden.
+    get claimsBoard() { return Boolean(active || pendingJoinChoice); },
   };
   window.sharedPartySession = controller;
 
@@ -1467,7 +1526,7 @@ export async function initializeSharedSessionsUi(callbacks) {
   document.addEventListener('click', handleSharedClick);
   document.addEventListener('visibilitychange', handleVisibility);
   window.addEventListener('online', () => {
-    if (active && !active.viewOnly && !active.accessRevoked && ['owner', 'editor'].includes(active.role)) {
+    if (isBoardParticipant(active)) {
       void pollSession();
       void startRealtime(active);
     }
@@ -1475,4 +1534,10 @@ export async function initializeSharedSessionsUi(callbacks) {
   render();
   const initialRoute = captureInitialRoute();
   await initializeRoute(initialRoute);
+  // A shared link keeps the loading placeholder until the cloud answers. If the
+  // route did not claim the board (wrong key, expired link, plain visit), reveal
+  // the personal board now instead of leaving the placeholder up.
+  if (typeof callbacks.revealBoard === 'function' && !active && !pendingJoinChoice) {
+    callbacks.revealBoard();
+  }
 }
