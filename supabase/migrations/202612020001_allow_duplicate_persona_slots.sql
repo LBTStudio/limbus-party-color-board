@@ -397,6 +397,65 @@ create trigger party_session_persona_author_tracking
 after update of party_keys on public.party_sessions
 for each row execute function public.track_party_session_persona_authors();
 
+-- Every snapshot reply carries the label capability, not only the public read RPC:
+-- poll_party_session and the edit RPCs all return this snapshot, and a client that
+-- only learns the capability from one path would lose live sync on the others.
+create or replace function public._party_session_snapshot(p_session_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = pg_catalog
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_session public.party_sessions%rowtype;
+  v_role text;
+  v_members jsonb;
+begin
+  if v_user_id is null then raise exception 'AUTH_REQUIRED' using errcode = '42501'; end if;
+  select s.* into v_session
+    from public.party_sessions s
+    join public.session_members m on m.session_id = s.id and m.user_id = v_user_id
+    where s.id = p_session_id;
+  if not found then raise exception 'SESSION_ACCESS_DENIED' using errcode = '42501'; end if;
+  select m.role into v_role
+    from public.session_members m
+    where m.session_id = p_session_id and m.user_id = v_user_id;
+  if v_session.archived_at is not null then
+    return jsonb_build_object(
+      'status','closed','session_id',v_session.id,'title',v_session.title,
+      'revision',v_session.revision,'role',v_role,'member_limit',v_session.member_limit,
+      'can_edit_labels',coalesce(v_role in ('owner','editor','viewer'), false)
+    );
+  end if;
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'display_name', m.display_name,
+    'role', m.role,
+    'joined_at', m.joined_at
+  ) order by m.joined_at), '[]'::jsonb)
+  into v_members
+  from public.session_members m
+  where m.session_id = p_session_id;
+
+  return jsonb_build_object(
+    'status','ok',
+    'session_id',v_session.id,
+    'title',v_session.title,
+    'party_keys',to_jsonb(v_session.party_keys),
+    'party_personas',public._party_personas_with_contributors(p_session_id, v_session.party_personas),
+    'revision',v_session.revision,
+    'updated_at',v_session.updated_at,
+    'role',v_role,
+    'members',v_members,'member_limit',v_session.member_limit,
+    'can_edit_labels',coalesce(v_role in ('owner','editor','viewer'), false)
+  );
+end;
+$$;
+
+-- Grants are unchanged; only the returned object gained a field.
+revoke all on function public._party_session_snapshot(uuid) from public, anon, authenticated;
+grant execute on function public._party_session_snapshot(uuid) to authenticated;
+
 -- A visitor who never joined and a member whose role is read-only both read as
 -- public-viewer, but only the member may relabel slots. The role stays untouched
 -- and the narrower capability travels beside it.

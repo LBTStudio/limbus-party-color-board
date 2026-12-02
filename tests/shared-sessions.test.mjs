@@ -781,9 +781,20 @@ test('a read-only member may correct PL names but not edit the composition', () 
   // Composition still requires an editor, unchanged.
   assert.match(duplicateSlots, /if not found or v_role not in \('owner','editor'\) then raise exception 'EDITOR_REQUIRED'/);
 
-  // A member who never edits is still told apart from an unjoined visitor.
+  // A member who never edits is still told apart from an unjoined visitor, on every
+  // reply that can reach the client: the public read, poll, and edit RPCs all
+  // return the shared snapshot helper.
   assert.match(duplicateSlots, /'can_edit_labels', coalesce\(v_member_role in \('owner', 'editor', 'viewer'\), false\)/);
-  assert.match(sharedUi, /canEditLabels: snapshot\.can_edit_labels === true/);
+  const snapshotFn = duplicateSlots.slice(
+    duplicateSlots.indexOf('function public._party_session_snapshot'),
+    duplicateSlots.indexOf('function public.read_public_party_session'),
+  );
+  assert.equal(
+    (snapshotFn.match(/'can_edit_labels',coalesce\(v_role in \('owner','editor','viewer'\), false\)/g) || []).length,
+    2,
+    'both the closed and open snapshot replies carry the capability',
+  );
+  assert.match(sharedUi, /applyRoleCapability\(active, snapshot\)/);
 
   // The board gates the label editor separately from the composition editor.
   assert.match(app, /function canEditPersonaLabels\(\)[\s\S]*?controller\.canEditLabels/);
@@ -800,15 +811,30 @@ test('a read-only member may correct PL names but not edit the composition', () 
 test('label capability survives every snapshot path without widening the role', () => {
   // One normalizer keeps the client on owner/editor/public-viewer while carrying
   // the read-only label permission beside it.
-  assert.match(sharedUi, /function applyRoleCapability\(session, role\)/);
-  assert.match(sharedUi, /session\.canEditLabels = \['owner', 'editor', 'viewer'\]\.includes\(role\)/);
-  assert.match(sharedUi, /session\.role = role === 'viewer' \? 'public-viewer' : role/);
+  assert.match(sharedUi, /function applyRoleCapability\(session, snapshot\)/);
+  assert.match(sharedUi, /typeof snapshot\.can_edit_labels === 'boolean'/);
+  assert.match(sharedUi, /session\.role = snapshot\.role === 'viewer' \? 'public-viewer' : snapshot\.role/);
   // Every path that can report a role must go through that normalizer.
   const roleWrites = sharedUi.match(/(?:session|active)\.role = [^=]/g) || [];
   assert.equal(roleWrites.length, 1, "only applyRoleCapability may assign the role: " + roleWrites.length);
-  assert.match(sharedUi, /function applySnapshot\(snapshot\)[\s\S]*?applyRoleCapability\(active, snapshot\.role\)/);
+  assert.match(sharedUi, /function applySnapshot\(snapshot\)[\s\S]*?applyRoleCapability\(active, snapshot\)/);
   // A lost membership is handled like lost editor access, not retried forever.
   assert.match(sharedUi, /EDITOR_REQUIRED\|MEMBER_REQUIRED\|SESSION_ACCESS_DENIED/);
+});
+
+test('an older server without can_edit_labels keeps editors syncing', () => {
+  // The flag exists so a read-only member can be told apart from an unjoined
+  // visitor. An older server omits it; treating that as "no" silently stops
+  // Realtime and polling for every owner and editor, so it must fall back.
+  assert.match(
+    sharedUi,
+    /session\.canEditLabels = typeof snapshot\.can_edit_labels === 'boolean'\n\s*\? snapshot\.can_edit_labels\n\s*: \['owner', 'editor', 'viewer'\]\.includes\(snapshot\.role\);/,
+  );
+  // poll_party_session replies carry the raw membership role, so the fallback has
+  // to cover viewer or a read-only member loses the label editor on every poll.
+  assert.match(sharedUi, /function applyRoleCapability\(session, snapshot\)[\s\S]*?'viewer'\]\.includes\(snapshot\.role\)/);
+  // Never an explicit false: that would lock out members on the old schema.
+  assert.doesNotMatch(sharedUi, /canEditLabels = false;\n\s*\} else/);
 });
 test('LBT local persona snapshots are synchronized through authorized shared-session RPCs', () => {
   const localImport = read('../js/persona-import.mjs');
@@ -1196,4 +1222,18 @@ test('shared party matrix attributes each persona to its adding member and follo
   assert.match(sharedUi, /void refreshContributorNames\(session\)/);
   assert.match(sharedUi, /bridge\.setPartyKeys\(session\.lastSavedKeys, session\.lastSavedPersonas\)/);
   assert.match(sharedUi, /key !== 'addedByDisplayName'/);
+});
+
+test('a server without the label RPC degrades instead of retrying forever', () => {
+  // PostgREST reports PGRST202 for a function the migration has not created yet.
+  assert.match(sharedUi, /function isMissingRpc\(error\)/);
+  assert.match(sharedUi, /PGRST202\|Could not find the function\|does not exist/);
+  // A label write against that server stops offering the editor and drops the
+  // retry, because the same operation ID can never succeed there.
+  assert.match(sharedUi, /operation\.labelsOnly && isMissingRpc\(error\)/);
+  assert.match(sharedUi, /session\.labelsUnsupported = true;/);
+  assert.match(sharedUi, /session\.retry = null;/);
+  assert.match(sharedUi, /function canEditLabels\(\)[\s\S]*?if \(active\.labelsUnsupported\) return false;/);
+  // Composition rights are unaffected: a missing label RPC is not lost access.
+  assert.doesNotMatch(sharedUi, /isMissingRpc[\s\S]{0,160}accessRevoked = true/);
 });

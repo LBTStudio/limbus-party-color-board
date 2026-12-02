@@ -182,10 +182,20 @@ function canEdit() {
 // Every snapshot path may report the stored membership role, but the rest of this
 // module branches on owner / editor / public-viewer alone. Normalize once here and
 // keep the label capability, which is the one thing a read-only role still grants.
-function applyRoleCapability(session, role) {
-  if (!role) return;
-  session.canEditLabels = ['owner', 'editor', 'viewer'].includes(role);
-  session.role = role === 'viewer' ? 'public-viewer' : role;
+//
+// The server reports can_edit_labels because a read-only member and an unjoined
+// visitor both arrive as public-viewer. Two paths still omit it: an older server,
+// and poll/snapshot responses that carry the raw membership role. Treating an
+// absent flag as "no" would silently stop live sync for every editor and lock a
+// read-only member out of labels, so fall back to the role. A role of owner,
+// editor, or viewer only ever comes from a membership row; an unjoined visitor
+// arrives as public-viewer and stays locked out either way.
+function applyRoleCapability(session, snapshot) {
+  if (!snapshot || !snapshot.role) return;
+  session.canEditLabels = typeof snapshot.can_edit_labels === 'boolean'
+    ? snapshot.can_edit_labels
+    : ['owner', 'editor', 'viewer'].includes(snapshot.role);
+  session.role = snapshot.role === 'viewer' ? 'public-viewer' : snapshot.role;
 }
 
 // Live updates matter to anyone who can write to the board, which now includes a
@@ -202,6 +212,10 @@ function isBoardParticipant(session) {
 function canEditLabels() {
   if (!active) return true;
   if (active.accessRevoked || active.status === 'closed' || active.incomingState) return false;
+  // The narrow label RPC ships with the migration that grants it. A server without
+  // it cannot accept the write, so stop offering the editor instead of saving into
+  // a retry loop.
+  if (active.labelsUnsupported) return false;
   // View-only is a per-device stop for everyone who could edit, so it wins here too.
   if (['owner', 'editor'].includes(active.role)) return !active.viewOnly;
   return active.canEditLabels === true;
@@ -576,7 +590,6 @@ async function activateSession(sessionId, prefetched = null) {
     memberLimit: Number(snapshot.member_limit) || 20,
     ownerDisplayName: snapshotOwnerDisplayName(snapshot),
     revision: Number(snapshot.revision) || 0,
-    canEditLabels: snapshot.can_edit_labels === true,
     lastSavedKeys: [...snapshot.party_keys],
     lastSavedPersonas: remotePersonas(snapshot),
     status: 'saved',
@@ -591,7 +604,13 @@ async function activateSession(sessionId, prefetched = null) {
     pollQueued: false,
     adminUpdatedAt: 0,
     controlBusy: false,
+    // Set when this server has no label RPC yet, so the editor stops offering a
+    // write that cannot land.
+    labelsUnsupported: false,
   };
+  // canEditLabels is derived here, never copied straight from a reply, so an older
+  // server without the field still yields the right capability.
+  applyRoleCapability(active, snapshot);
   admin = null;
   setSharedPanelOpen(true);
   setRoute('session=' + active.sessionId);
@@ -799,7 +818,7 @@ async function pollSession() {
       return;
     }
     const previousRole = session.role;
-    applyRoleCapability(session, result.role);
+    applyRoleCapability(session, result);
     if (result.public_view_enabled !== undefined) session.publicViewEnabled = result.public_view_enabled !== false;
     if (result.public_edit_enabled !== undefined) session.publicEditEnabled = result.public_edit_enabled !== false;
     if (Number(result.member_limit) > 0) session.memberLimit = Number(result.member_limit);
@@ -867,7 +886,7 @@ function applySnapshot(snapshot) {
   if (!active || !Array.isArray(snapshot.party_keys)) return;
   active.revision = Number(snapshot.revision) || active.revision;
   active.title = snapshot.title || active.title;
-  applyRoleCapability(active, snapshot.role);
+  applyRoleCapability(active, snapshot);
   active.ownerDisplayName = snapshotOwnerDisplayName(snapshot, active.ownerDisplayName);
   if (Number(snapshot.member_limit) > 0) active.memberLimit = Number(snapshot.member_limit);
   active.lastSavedKeys = [...snapshot.party_keys];
@@ -1109,6 +1128,13 @@ function onPartyChanged() {
   void sendSave(active, operation);
 }
 
+// PostgREST answers PGRST202 when the function is absent, which is how a client
+// running ahead of the migration sees a not-yet-deployed RPC.
+function isMissingRpc(error) {
+  const text = String(error?.code || '') + ' ' + String(error?.message || '');
+  return /PGRST202|Could not find the function|does not exist/i.test(text);
+}
+
 async function sendSave(session, operation) {
   try {
     const result = operation.labelsOnly
@@ -1147,7 +1173,7 @@ async function sendSave(session, operation) {
     session.title = result.title || session.title;
     session.ownerDisplayName = snapshotOwnerDisplayName(result, session.ownerDisplayName);
     const previousRole = session.role;
-    applyRoleCapability(session, result.role);
+    applyRoleCapability(session, result);
     const roleChanged = session.role !== previousRole;
     statusMessage = '保存済み · revision ' + session.revision;
     if (roleChanged) bridge.renderAll();
@@ -1162,6 +1188,13 @@ async function sendSave(session, operation) {
       stopPolling();
       stopRealtime();
       statusMessage = '編集参加権限が解除されたため保存できません。未保存の内容はこの画面に残しています。共有編成を閉じる前に必要な情報を控えてください。';
+    } else if (operation.labelsOnly && isMissingRpc(error)) {
+      // The label RPC is not deployed on this server yet. Labels stay editable in
+      // this tab but cannot be shared, so do not keep a retry that can never land.
+      session.labelsUnsupported = true;
+      session.retry = null;
+      session.status = 'saved';
+      statusMessage = 'この共有スペースではPL名の共有保存がまだ有効になっていません。編成そのものの保存は他の編集者が行えます。';
     } else {
       session.status = 'unsaved';
       statusMessage = '未保存の編集があります: ' + (error.message || '通信エラー') + '。同じ操作IDで再試行できます。';
